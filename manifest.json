@@ -9,6 +9,14 @@
     "imageUrl": "https://raw.githubusercontent.com/zian-yan/jellyfin-plugin-ratings/main/assets/icon.png",
     "versions": [
       {
+        "version": "1.3.0.0",
+        "changelog": "- 优化：进入详情页即刻并发拉取评分，搭配浏览器持久化缓存与慢源自动补刷，打开更快且不闪烁。\n- 优化：合并 Wikidata 外链查询、并行抓取认证角标，并跳过无必要的反查请求。\n- 优化：磁盘缓存升级为流式读写、防抖落盘、LRU 淘汰与配置指纹感知，升级不再全量失效，空结果仅短负缓存且损坏自动隔离。\n- 新增：设置页支持配置缓存保留天数、容量上限与一键清空缓存；新增手动「评分缓存预热」计划任务。\n- 修复：移除前端常驻轮询、按需启停 DOM 观察器并切页取消旧请求；治理服务端定时器、连接池与限流字典的潜在内存泄漏。",
+        "targetAbi": "12.0.0.0",
+        "sourceUrl": "https://github.com/zian-yan/jellyfin-plugin-ratings/releases/download/v1.3.0/ratings-1.3.0.0-jf12.zip",
+        "checksum": "700928517d7756e08a9c23495542c611",
+        "timestamp": "2026-12-31T14:46:18Z"
+      },
+      {
         "version": "1.2.4.0",
         "changelog": "- 修复：TMDb 分数的量纲换算错误，评分 ≤ 1.0 的影片会被显示成放大 10 倍的数字。\n- 修复：分集页在拿不到该集分数时（只配 MDBList、或该集暂无票数），整剧 TMDb 分会冒充该集分数显示。\n- 修复：某个用户中途关掉页面会把正在抓取的同一部片从其他用户的请求里一并取消（进而 500，且不写缓存）。\n- 修复：MDBList 触发 429 限流时被当成数据源故障，连续几次就会让整个来源冷却十分钟。\n- 修复：并发刷新与后台补全同时写缓存时，晚到的旧数据可能覆盖新数据。\n- 修复：MDBList 的观众分多一种来源名（`tomatoesaudience`）时整条丢失。\n- 优化：缓存失效跟随插件版本，升级后不会再拿旧语义的缓存；数值解析固定用 invariant 格式。\n- 优化：匿名健康检查接口也纳入限流，且不再回显其他请求的查询串。",
         "targetAbi": "12.0.0.0",
