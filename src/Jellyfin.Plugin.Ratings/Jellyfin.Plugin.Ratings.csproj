@@ -28,6 +28,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Jellyfin.Plugin.Ratings.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- 提供商 logo：assets/logo 是唯一来源，编译期嵌入，避免插件目录只读或路径问题 -->
     <EmbeddedResource Include="..\..\assets\logo\*.png"
                       LogicalName="Jellyfin.Plugin.Ratings.Web.logos.%(Filename)%(Extension)" />

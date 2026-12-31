@@ -24,6 +24,12 @@ public sealed class RatingsHtmlInjector
     private const string ScriptUrl = "/Ratings/v1/client.js";
     private const string Marker = "data-jellyfin-ratings";
 
+    /// <summary>只允许改写不超过 2 MB 的 HTML 响应，避免异常大响应撑爆内存。</summary>
+    private const long MaxHtmlBytes = 2 * 1024 * 1024;
+
+    private static readonly string ScriptVersion =
+        typeof(Plugin).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
+
     /// <summary>前几次 index 请求按 Information 记录，之后降到 Debug，避免刷屏。</summary>
     private const int VerboseRequests = 3;
 
@@ -84,6 +90,15 @@ public sealed class RatingsHtmlInjector
                         LogText.Clean(context.Request.Path.ToString()));
                 }
 
+                await CopyBackAsync(buffer, originalBody, context).ConfigureAwait(false);
+                return;
+            }
+
+            var contentType = context.Response.ContentType;
+            if ((!string.IsNullOrEmpty(contentType)
+                    && contentType.IndexOf("text/html", StringComparison.OrdinalIgnoreCase) < 0)
+                || buffer.Length > MaxHtmlBytes)
+            {
                 await CopyBackAsync(buffer, originalBody, context).ConfigureAwait(false);
                 return;
             }
@@ -243,7 +258,7 @@ public sealed class RatingsHtmlInjector
             prefix += path.Substring(0, tail);
         }
 
-        return prefix + ScriptUrl;
+        return prefix + ScriptUrl + "?v=" + Uri.EscapeDataString(ScriptVersion);
     }
 
     private static int IndexOfSuffix(string path, string suffix)

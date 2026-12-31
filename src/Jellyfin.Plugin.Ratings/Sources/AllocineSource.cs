@@ -46,7 +46,7 @@ public sealed partial class AllocineSource : IRatingSource
 
         if (!page.Ok)
         {
-            return SourceResult.Failed($"allocine: HTTP {page.Status} {page.Error}".Trim());
+            return SourceResult.Failed($"allocine: HTTP {page.Status} {page.Error}".Trim(), page.Status);
         }
 
         var notes = NoteRegex().Matches(page.Body);

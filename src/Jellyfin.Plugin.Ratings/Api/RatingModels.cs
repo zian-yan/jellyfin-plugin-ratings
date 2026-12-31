@@ -83,6 +83,9 @@ public sealed class RatingsResponse
 
     public bool FromCache { get; set; }
 
+    /// <summary>Gets or sets 是否为宽限期早退的部分结果（完整响应时保持 null，序列化自动省略）。</summary>
+    public bool? Partial { get; set; }
+
     public DateTimeOffset FetchedAt { get; set; } = DateTimeOffset.UtcNow;
 
     /// <summary>Gets or sets 各数据源的失败摘要，便于排障（可用 ExposeErrors 关闭）。</summary>
@@ -150,16 +153,15 @@ public sealed class RatingQuery
     }
 
     /// <summary>
-    /// 缓存键前缀带插件版本：升级后旧缓存的语义（例如「没有 TMDb 分」）自动失效，
-    /// 不必等 TTL 到期，也不会让用户误以为修复没生效。
+    /// 独立的缓存结构版本：仅在缓存数据结构或评分语义发生不兼容变更时递增，
+    /// 避免常规补丁升级导致全部持久化缓存失效。
     /// </summary>
-    private static readonly string CacheSchema =
-        "v" + (typeof(RatingQuery).Assembly.GetName().Version?.ToString(3) ?? "0");
+    public const string CacheSchemaVersion = "s1";
 
     public string CacheKey()
     {
         var sb = new StringBuilder();
-        sb.Append(CacheSchema).Append('|');
+        sb.Append(CacheSchemaVersion).Append('|');
         sb.Append(MediaType).Append('|');
         sb.Append(TmdbId ?? "-").Append('|');
         sb.Append(ImdbId ?? "-").Append('|');
@@ -167,6 +169,18 @@ public sealed class RatingQuery
         sb.Append(Episode?.ToString(CultureInfo.InvariantCulture) ?? "-");
         return sb.ToString();
     }
+
+    public RatingQuery Clone() => new()
+    {
+        ItemId = ItemId,
+        MediaType = MediaType,
+        TmdbId = TmdbId,
+        ImdbId = ImdbId,
+        Title = Title,
+        Year = Year,
+        Season = Season,
+        Episode = Episode
+    };
 }
 
 /// <summary>前端展示配置（轻量，不含任何密钥）。</summary>

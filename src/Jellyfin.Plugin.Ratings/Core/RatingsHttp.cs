@@ -1,6 +1,6 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -31,29 +31,132 @@ public sealed class RatingsHttp : IDisposable
     /// <summary>TCP 建连超时。与「整体请求超时」无关，后者由 CancellationToken 控制。</summary>
     private const int ConnectTimeoutSeconds = 5;
 
-    private readonly ConcurrentDictionary<string, HttpClient> _clients = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>单次外部响应体最大读取字节数（2 MB），避免抓取异常页面导致内存飙升。</summary>
+    public const int DefaultMaxResponseBytes = 2 * 1024 * 1024;
+
+    /// <summary>切换代理后延迟释放旧客户端的等待时长（覆盖最长单次请求 60s 超时）。</summary>
+    private static readonly TimeSpan RetiredClientGracePeriod = TimeSpan.FromSeconds(65);
+
+    private readonly object _clientLock = new();
+    private readonly List<HttpClient> _retiredClients = new();
+    private readonly CancellationTokenSource _disposeCts = new();
+    private readonly Func<string, HttpMessageHandler>? _handlerFactory;
+    private readonly int _maxResponseBytes;
     private readonly ILogger<RatingsHttp> _logger;
+    private ClientHolder? _current;
+    private int _disposed;
+
+    private sealed class ClientHolder
+    {
+        public required string Proxy { get; init; }
+
+        public required HttpClient Client { get; init; }
+    }
 
     public RatingsHttp(ILogger<RatingsHttp> logger)
+        : this(logger, null, DefaultMaxResponseBytes)
+    {
+    }
+
+    internal RatingsHttp(
+        ILogger<RatingsHttp> logger,
+        Func<string, HttpMessageHandler>? handlerFactory,
+        int maxResponseBytes = DefaultMaxResponseBytes)
     {
         _logger = logger;
+        _handlerFactory = handlerFactory;
+        _maxResponseBytes = Math.Max(1024, maxResponseBytes);
+    }
+
+    internal string? CurrentProxy
+    {
+        get
+        {
+            lock (_clientLock)
+            {
+                return _current?.Proxy;
+            }
+        }
+    }
+
+    internal int RetiredClientCount
+    {
+        get
+        {
+            lock (_clientLock)
+            {
+                return _retiredClients.Count;
+            }
+        }
     }
 
     /// <summary>
-    /// 按代理地址缓存 HttpClient。这里刻意只用代理做 key：
-    /// 之前把超时也拼进 key，用户每调一次超时就会多出一个永不释放的 HttpClient。
-    /// 连接建立超时与整体请求超时是两件事，前者固定即可，后者由调用方的 CancellationToken 控制。
+    /// 仅保留当前生效代理对应的单一 HttpClient 实例。
+    /// 代理地址变更时原子切换，并将旧客户端放入延迟释放队列，避免历史代理实例永久堆积。
     /// </summary>
     private HttpClient GetClient(PluginConfiguration config)
     {
         var proxy = config.HttpProxy?.Trim() ?? string.Empty;
 
-        return _clients.GetOrAdd(proxy, _ =>
+        var current = Volatile.Read(ref _current);
+        if (current is not null && string.Equals(current.Proxy, proxy, StringComparison.OrdinalIgnoreCase))
         {
-            var handler = new SocketsHttpHandler
+            return current.Client;
+        }
+
+        HttpClient? retired = null;
+        HttpClient active;
+        lock (_clientLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                throw new ObjectDisposedException(nameof(RatingsHttp));
+            }
+
+            if (_current is not null && string.Equals(_current.Proxy, proxy, StringComparison.OrdinalIgnoreCase))
+            {
+                return _current.Client;
+            }
+
+            var nextClient = CreateClient(proxy);
+            retired = _current?.Client;
+            if (retired is not null)
+            {
+                _retiredClients.Add(retired);
+            }
+
+            _current = new ClientHolder
+            {
+                Proxy = proxy,
+                Client = nextClient
+            };
+            active = nextClient;
+        }
+
+        if (retired is not null)
+        {
+            ScheduleRetireDispose(retired);
+        }
+
+        return active;
+    }
+
+    private HttpClient CreateClient(string proxy)
+    {
+        HttpMessageHandler handler;
+        if (_handlerFactory is not null)
+        {
+            handler = _handlerFactory(proxy);
+        }
+        else
+        {
+            var sockets = new SocketsHttpHandler
             {
                 AutomaticDecompression = DecompressionMethods.All,
                 PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+                PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
+                EnableMultipleHttp2Connections = true,
+                MaxConnectionsPerServer = 16,
                 ConnectTimeout = TimeSpan.FromSeconds(ConnectTimeoutSeconds)
             };
 
@@ -61,20 +164,55 @@ public sealed class RatingsHttp : IDisposable
             {
                 try
                 {
-                    handler.Proxy = new WebProxy(proxy);
-                    handler.UseProxy = true;
+                    sockets.Proxy = new WebProxy(proxy);
+                    sockets.UseProxy = true;
                 }
                 catch (UriFormatException ex)
                 {
-                    _logger.LogWarning(ex, "[Ratings] 代理地址无效，已回退直连: {Proxy}", proxy);
+                    _logger.LogWarning(ex, "[Ratings] 代理地址无效，已回退直连: {Proxy}", LogText.Clean(proxy));
                 }
             }
 
-            return new HttpClient(handler, disposeHandler: true)
+            handler = sockets;
+        }
+
+        return new HttpClient(handler, disposeHandler: true)
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
+    }
+
+    private void ScheduleRetireDispose(HttpClient retired)
+    {
+        var token = _disposeCts.Token;
+        _ = Task.Run(async () =>
+        {
+            try
             {
-                Timeout = Timeout.InfiniteTimeSpan // 超时由调用方的 CancellationToken 控制
-            };
-        });
+                await Task.Delay(RetiredClientGracePeriod, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            bool shouldDispose;
+            lock (_clientLock)
+            {
+                shouldDispose = _retiredClients.Remove(retired);
+            }
+
+            if (shouldDispose)
+            {
+                try
+                {
+                    retired.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }, CancellationToken.None);
     }
 
     public Task<HttpResult> GetAsync(
@@ -141,11 +279,32 @@ public sealed class RatingsHttp : IDisposable
         try
         {
             var client = GetClient(config);
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cts.Token)
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token)
                 .ConfigureAwait(false);
 
-            var text = await response.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
             var status = (int)response.StatusCode;
+            var contentLength = response.Content.Headers.ContentLength;
+            if (contentLength.HasValue && contentLength.Value > _maxResponseBytes)
+            {
+                logger.LogWarning(
+                    "[Ratings] 响应体超过上限 ({Length} > {Limit} 字节): {Host}{Path}",
+                    contentLength.Value,
+                    _maxResponseBytes,
+                    SafeHost(url),
+                    SafePath(url));
+                return new HttpResult(0, string.Empty, "response too large");
+            }
+
+            var (text, tooLarge) = await ReadBoundedStringAsync(response.Content, cts.Token).ConfigureAwait(false);
+            if (tooLarge)
+            {
+                logger.LogWarning(
+                    "[Ratings] 响应体流式读取超过上限 ({Limit} 字节): {Host}{Path}",
+                    _maxResponseBytes,
+                    SafeHost(url),
+                    SafePath(url));
+                return new HttpResult(0, string.Empty, "response too large");
+            }
 
             if (status is >= 300 and < 400)
             {
@@ -172,6 +331,56 @@ public sealed class RatingsHttp : IDisposable
         {
             logger.LogError(ex, "[Ratings] 未预期错误: {Host}{Path}", SafeHost(url), SafePath(url));
             return new HttpResult(0, string.Empty, ex.Message);
+        }
+    }
+
+    private async Task<(string Text, bool TooLarge)> ReadBoundedStringAsync(HttpContent content, CancellationToken cancellationToken)
+    {
+        await using var stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var memory = new MemoryStream();
+        var buffer = new byte[16 * 1024];
+        var total = 0;
+
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                break;
+            }
+
+            total += read;
+            if (total > _maxResponseBytes)
+            {
+                return (string.Empty, true);
+            }
+
+            memory.Write(buffer, 0, read);
+        }
+
+        if (total == 0)
+        {
+            return (string.Empty, false);
+        }
+
+        var encoding = ResolveEncoding(content.Headers.ContentType?.CharSet);
+        return (encoding.GetString(memory.GetBuffer(), 0, (int)memory.Length), false);
+    }
+
+    private static Encoding ResolveEncoding(string? charset)
+    {
+        if (string.IsNullOrWhiteSpace(charset))
+        {
+            return Encoding.UTF8;
+        }
+
+        try
+        {
+            return Encoding.GetEncoding(charset.Trim().Trim('"'));
+        }
+        catch (ArgumentException)
+        {
+            return Encoding.UTF8;
         }
     }
 
@@ -216,11 +425,42 @@ public sealed class RatingsHttp : IDisposable
 
     public void Dispose()
     {
-        foreach (var client in _clients.Values)
+        if (Interlocked.Exchange(ref _disposed, 1) == 1)
         {
-            client.Dispose();
+            return;
         }
 
-        _clients.Clear();
+        try
+        {
+            _disposeCts.Cancel();
+        }
+        catch
+        {
+        }
+
+        List<HttpClient> toDispose;
+        lock (_clientLock)
+        {
+            toDispose = new List<HttpClient>(_retiredClients);
+            _retiredClients.Clear();
+            if (_current is not null)
+            {
+                toDispose.Add(_current.Client);
+                _current = null;
+            }
+        }
+
+        foreach (var client in toDispose)
+        {
+            try
+            {
+                client.Dispose();
+            }
+            catch
+            {
+            }
+        }
+
+        _disposeCts.Dispose();
     }
 }

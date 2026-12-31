@@ -84,6 +84,14 @@ public class HtmlInjectionTests
         // 反代子路径部署：注入地址必须带上前缀，否则脚本 404，页面永远没有评分
         var html = await _fixture.Client.GetStringAsync("/jf/web/index.html");
 
-        Assert.Contains("src=\"/jf/Ratings/v1/client.js\"", html);
+        Assert.Contains("src=\"/jf/Ratings/v1/client.js?v=", html);
+    }
+
+    [Fact]
+    public async Task AppendsVersionQueryStringToInjectedScript()
+    {
+        var html = await _fixture.Client.GetStringAsync("/web/index.html");
+
+        Assert.Contains("src=\"/Ratings/v1/client.js?v=", html);
     }
 }

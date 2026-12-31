@@ -6,16 +6,12 @@
 
 ## 核心功能
 
-- **多来源评分聚合**：MDBList（IMDb、TMDb、烂番茄、Popcornmeter、Metacritic、Trakt、Letterboxd、MyAnimeList）、TMDb、AniList、Kinopoisk、豆瓣、AlloCiné。
-- **分集 / 分季评分**：从 `Episode` / `Season` 回溯到 `Series` 取 TMDb ID，按季集号定位，只显示该集评分。
-- **认证角标**：烂番茄「新鲜认证 / 观众认证」、Metacritic「必看」替换为认证版图标。
-- **服务端缓存与并发去重**：默认缓存 720 分钟，内存 + 磁盘双层（重启不丢），同一部片多人同时打开只发一轮请求；过期后先返回旧值再后台刷新，定时任务每 6 小时清理超期项。
-- **首屏不闪旧评分**：进入详情页立刻占位，取到外部评分再渲染，不会出现「先显示 Jellyfin 原始评分、几秒后被替换」的跳变；同一会话内回看直接预渲染。
-- **失败隔离与熔断**：单源异常不影响其他来源；连续失败进入冷却期，避免拖慢详情页。
-- **零文件写入的脚本注入**：不修改磁盘上的 `index.html`，容器 / 只读 rootfs / 升级不丢配置；所有来源 logo 以嵌入资源打包，不依赖外部 CDN。
-- **密钥不暴露**：API Key 只存服务端配置，浏览器永远拿不到；日志输出前自动脱敏。
-- **接口默认要求登录态**：查询接口需 Jellyfin 登录态（浏览器端由注入脚本自动带上），并按客户端 120 次/分钟限流——否则任何人都能把它当成免费的外部 API 代理，刷光你的 MDBList 配额。静态资源（logo、`client.js`）不受影响。
-- **可诊断**：`/Ratings/v1/health` 一次性给出注入状态、缓存条数与各数据源健康度（未登录时只返回版本、注入状态与缓存条数）。
+- **多来源聚合**：支持 MDBList（IMDb、TMDb、烂番茄、Metacritic、Trakt、Letterboxd、MAL）、TMDb、AniList、Kinopoisk、豆瓣、AlloCiné 及烂番茄 / Metacritic 认证角标。
+- **分集 / 分季评分**：自动回溯剧集 TMDb ID，分集与分季页只展示对应层级评分。
+- **详情页秒开**：路由进入即并发拉数，服务端 + 浏览器双层持久化缓存，过期先展示旧值再后台刷新，无原生评分跳变。
+- **持久化与预热**：流式磁盘缓存支持配置保留天数、容量上限与一键清空；提供手动预热与定时维护计划任务。
+- **稳定低开销**：单源失败隔离与熔断，切页自动中止旧请求、按需监听 DOM，避免常驻轮询与内存泄漏。
+- **免改文件 & 安全**：零磁盘写入注入脚本与本地嵌入图标；密钥仅存服务端，查询接口默认鉴权并限流，`/Ratings/v1/health` 可一键诊断。
 
 ---
 
@@ -36,10 +32,6 @@ https://raw.githubusercontent.com/zian-yan/jellyfin-plugin-ratings/main/manifest
 3. 切到 **目录**（Catalog）标签，找到 **Ratings** → 点 **安装**
 4. 按提示重启 Jellyfin
 
-> `raw.githubusercontent.com` 访问不稳定时，可改用 jsDelivr 镜像（缓存约 12 小时）：
-> `https://cdn.jsdelivr.net/gh/zian-yan/jellyfin-plugin-ratings@main/manifest.json`
->
-> 旧地址 `https://zian-yan.github.io/jellyfin-plugin-ratings/manifest.json`（GitHub Pages）已下线，若仓库里还留着请删除并重建为上面的地址。
 
 ### 方式二：手动安装
 

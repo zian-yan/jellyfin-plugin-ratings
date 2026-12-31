@@ -87,4 +87,35 @@ public class PluginConfiguration : BasePluginConfiguration
 
     /// <summary>失败冷却时长（分钟）。</summary>
     public int CooldownMinutes { get; set; } = 10;
+
+    /// <summary>过期旧值在磁盘上的保留天数（用于详情页秒开与后台刷新）。</summary>
+    public int CacheRetentionDays { get; set; } = 30;
+
+    /// <summary>缓存最大条目数，超出后按最近访问时间批量淘汰。</summary>
+    public int MaxCacheEntries { get; set; } = 20000;
+
+    /// <summary>手动预热任务单次最多处理的媒体条目数。</summary>
+    public int PrewarmMaxItems { get; set; } = 200;
+
+    /// <summary>手动预热任务的并发抓取数。</summary>
+    public int PrewarmConcurrency { get; set; } = 2;
+
+    /// <summary>
+    /// 计算影响评分结果的数据源配置指纹（不含任何密钥明文）。
+    /// 配置开关或凭据状态变化后，旧缓存会被视为 stale：先秒渲染旧值，再后台按新配置刷新。
+    /// </summary>
+    public string ComputeSourcesFingerprint()
+    {
+        var maxRatings = Math.Clamp(MaxRatingsPerItem, 1, 20);
+        return string.Concat(
+            "m", EnableMdbList ? (string.IsNullOrWhiteSpace(MdbListApiKey) ? "1" : "2") : "0",
+            "t", EnableTmdb ? (string.IsNullOrWhiteSpace(TmdbApiKey) ? "1" : "2") : "0",
+            "a", EnableAniList ? "1" : "0",
+            "k", EnableKinopoisk ? (string.IsNullOrWhiteSpace(KinopoiskApiKey) ? "1" : "2") : "0",
+            "d", EnableDouban ? "1" : "0",
+            "l", EnableAllocine ? "1" : "0",
+            "c", EnableCertifications ? "1" : "0",
+            "e", EnableEpisodeRatings ? "1" : "0",
+            "x", maxRatings.ToString(System.Globalization.CultureInfo.InvariantCulture));
+    }
 }

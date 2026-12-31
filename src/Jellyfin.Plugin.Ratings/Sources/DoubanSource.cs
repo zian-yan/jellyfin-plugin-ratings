@@ -42,7 +42,7 @@ public sealed partial class DoubanSource : IRatingSource
 
         if (!page.Ok)
         {
-            return SourceResult.Failed($"douban: HTTP {page.Status} {page.Error}".Trim());
+            return SourceResult.Failed($"douban: HTTP {page.Status} {page.Error}".Trim(), page.Status);
         }
 
         var match = RatingNumRegex().Match(page.Body);

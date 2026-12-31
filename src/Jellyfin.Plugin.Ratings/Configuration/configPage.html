@@ -91,6 +91,25 @@
                         <input id="CacheMinutes" type="number" min="0" max="43200" is="emby-input" />
                     </div>
                     <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="CacheRetentionDays">持久化缓存保留天数（1-365）</label>
+                        <input id="CacheRetentionDays" type="number" min="1" max="365" is="emby-input" />
+                        <div class="fieldDescription">新鲜期过后仍在保留天数内的评分会先秒开渲染，再后台异步刷新。</div>
+                    </div>
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="MaxCacheEntries">缓存最大条目数（500-100000）</label>
+                        <input id="MaxCacheEntries" type="number" min="500" max="100000" is="emby-input" />
+                        <div class="fieldDescription">超出上限时按最近访问时间批量淘汰最久未用条目。</div>
+                    </div>
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="PrewarmMaxItems">预热任务单次上限（10-5000）</label>
+                        <input id="PrewarmMaxItems" type="number" min="10" max="5000" is="emby-input" />
+                        <div class="fieldDescription">在「控制台 → 计划任务 → 评分缓存预热」手动运行时生效，默认不自动触发。</div>
+                    </div>
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="PrewarmConcurrency">预热任务并发数（1-5）</label>
+                        <input id="PrewarmConcurrency" type="number" min="1" max="5" is="emby-input" />
+                    </div>
+                    <div class="inputContainer">
                         <label class="inputLabel inputLabelUnfocused" for="TimeoutSeconds">单次外部请求超时（秒）</label>
                         <input id="TimeoutSeconds" type="number" min="2" max="60" is="emby-input" />
                     </div>
@@ -136,6 +155,12 @@
                         <span>保存</span>
                     </button>
                 </div>
+                <div style="margin-top:0.8em">
+                    <button is="emby-button" type="button" id="clearRatingsCacheBtn" class="raised block emby-button">
+                        <span>清空评分缓存</span>
+                    </button>
+                    <div id="clearCacheStatus" class="fieldDescription" style="margin-top:0.4em"></div>
+                </div>
 
                 <div class="fieldDescription" style="margin-top:1em">
                     诊断接口：<a id="ratingsHealthLink" href="#" target="_blank" rel="noopener">/Ratings/v1/health</a>
@@ -162,6 +187,10 @@
             var numberFields = {
                 MaxRatingsPerItem: 6,
                 CacheMinutes: 720,
+                CacheRetentionDays: 30,
+                MaxCacheEntries: 20000,
+                PrewarmMaxItems: 200,
+                PrewarmConcurrency: 2,
                 TimeoutSeconds: 8,
                 EnrichmentGraceMs: 1200,
                 FailureThreshold: 3,
@@ -241,13 +270,66 @@
                 return false;
             }
 
-            function init() {
-                setHealthLink();
-                loadConfig();
+            function clearCache() {
+                if (!window.ApiClient) {
+                    return;
+                }
+                var statusEl = el('clearCacheStatus');
+                if (statusEl) {
+                    statusEl.textContent = '正在清空缓存...';
+                }
+                Dashboard.showLoadingMsg();
+                var url = ApiClient.getUrl('Ratings/v1/cache/clear');
+                var token = typeof ApiClient.accessToken === 'function' ? ApiClient.accessToken() : null;
+                var headers = token ? { Authorization: 'MediaBrowser Token="' + token + '"' } : {};
+                fetch(url, { method: 'POST', credentials: 'same-origin', headers: headers })
+                    .then(function (response) {
+                        if (!response.ok) {
+                            throw new Error('HTTP ' + response.status);
+                        }
+                        return response.json();
+                    })
+                    .then(function (data) {
+                        if (window.jellyfinRatings && typeof window.jellyfinRatings.clearClientCache === 'function') {
+                            window.jellyfinRatings.clearClientCache();
+                        }
+                        if (statusEl) {
+                            statusEl.textContent = '已清空服务端缓存 ' + ((data && data.cleared) || 0) + ' 条（及当前浏览器缓存）。';
+                        }
+                    })
+                    .catch(function (err) {
+                        if (statusEl) {
+                            statusEl.textContent = '清空缓存失败：' + (err && err.message ? err.message : '请确认当前账号为管理员');
+                        }
+                    })
+                    .finally(function () {
+                        Dashboard.hideLoadingMsg();
+                    });
+            }
+
+            function bindOnce() {
                 var form = el('ratingsConfigForm');
-                if (form) {
+                if (form && !form.dataset.jfrBound) {
+                    form.dataset.jfrBound = '1';
                     form.addEventListener('submit', saveConfig);
                 }
+                var clearBtn = el('clearRatingsCacheBtn');
+                if (clearBtn && !clearBtn.dataset.jfrBound) {
+                    clearBtn.dataset.jfrBound = '1';
+                    clearBtn.addEventListener('click', clearCache);
+                }
+            }
+
+            function init() {
+                bindOnce();
+                setHealthLink();
+                loadConfig();
+            }
+
+            var page = el('RatingsConfigPage');
+            if (page && !page.dataset.jfrViewBound) {
+                page.dataset.jfrViewBound = '1';
+                page.addEventListener('viewshow', init);
             }
 
             if (document.readyState === 'loading') {
@@ -255,8 +337,6 @@
             } else {
                 init();
             }
-
-            document.addEventListener('pageshow', init);
         })();
     </script>
 </div>

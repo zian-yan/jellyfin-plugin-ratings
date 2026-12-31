@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Linq;
 using System.Threading;
 
 namespace Jellyfin.Plugin.Ratings.Core;
@@ -25,8 +26,18 @@ public sealed class RequestThrottle
     /// <summary>窗口结束后再保留这么久，覆盖「刚好在窗口边界」的并发请求。</summary>
     private const int BucketTtlMs = 180_000;
 
+    /// <summary>限流字典默认最大客户端桶数，防止海量伪造或动态对端撑爆内存。</summary>
+    public const int DefaultMaxTrackedClients = 10_000;
+
     private readonly ConcurrentDictionary<string, Bucket> _buckets = new(StringComparer.Ordinal);
+    private readonly int _maxTrackedClients;
     private int _callsSinceSweep;
+    private int _pruning;
+
+    public RequestThrottle(int maxTrackedClients = DefaultMaxTrackedClients)
+    {
+        _maxTrackedClients = Math.Max(16, maxTrackedClients);
+    }
 
     private sealed class Bucket
     {
@@ -64,13 +75,14 @@ public sealed class RequestThrottle
                 bucket.Count = 0;
             }
 
-            bucket.LastSeen = now;
+            Volatile.Write(ref bucket.LastSeen, now);
             bucket.Count++;
 
             if (bucket.Count > limitPerMinute)
             {
                 var remainingMs = WindowMs - (now - bucket.WindowStart);
                 retryAfterSeconds = (int)Math.Max(1, remainingMs / 1000 + 1);
+                SweepIfNeeded(now);
                 return false;
             }
         }
@@ -79,21 +91,65 @@ public sealed class RequestThrottle
         return true;
     }
 
+    /// <summary>主动清理过期客户端桶，并在超出容量上限时按最近访问时间批量淘汰。</summary>
+    public int Prune()
+    {
+        return PruneInternal(Environment.TickCount64);
+    }
+
     private void SweepIfNeeded(long now)
     {
-        if (Interlocked.Increment(ref _callsSinceSweep) < SweepIntervalCalls)
+        var overCapacity = _buckets.Count > _maxTrackedClients;
+        if (!overCapacity && Interlocked.Increment(ref _callsSinceSweep) < SweepIntervalCalls)
         {
             return;
         }
 
         Interlocked.Exchange(ref _callsSinceSweep, 0);
+        PruneInternal(now);
+    }
 
-        foreach (var kv in _buckets)
+    private int PruneInternal(long now)
+    {
+        if (Interlocked.CompareExchange(ref _pruning, 1, 0) != 0)
         {
-            if (now - Volatile.Read(ref kv.Value.LastSeen) > BucketTtlMs)
+            return 0;
+        }
+
+        try
+        {
+            var removed = 0;
+            foreach (var kv in _buckets)
             {
-                _buckets.TryRemove(kv.Key, out _);
+                if (now - Volatile.Read(ref kv.Value.LastSeen) > BucketTtlMs
+                    && _buckets.TryRemove(kv.Key, out _))
+                {
+                    removed++;
+                }
             }
+
+            var target = Math.Max(1, (int)(_maxTrackedClients * 0.9));
+            var overflow = _buckets.Count - target;
+            if (_buckets.Count > _maxTrackedClients && overflow > 0)
+            {
+                foreach (var item in _buckets
+                    .Select(pair => (pair.Key, LastSeen: Volatile.Read(ref pair.Value.LastSeen)))
+                    .OrderBy(pair => pair.LastSeen)
+                    .Take(overflow)
+                    .ToArray())
+                {
+                    if (_buckets.TryRemove(item.Key, out _))
+                    {
+                        removed++;
+                    }
+                }
+            }
+
+            return removed;
+        }
+        finally
+        {
+            Volatile.Write(ref _pruning, 0);
         }
     }
 }

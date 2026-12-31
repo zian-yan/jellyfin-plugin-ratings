@@ -2,10 +2,12 @@
  * Jellyfin Ratings 客户端脚本（服务端插件版）
  * 只做「取数 → 渲染 → 隐藏内置评分」：数据来自同源 /Ratings/v1，密钥与缓存都在服务端。
  *
- * 锚点策略：Jellyfin Web 会把旧页面留在 DOM 里并隐藏，只按选择器取第一个会命中隐藏页（甚至是上一部片的残留）。
- *   1. 只在「可见且含内置评分元素」的盒子里工作；
- *   2. 隐藏内置评分的作用域限定在那个盒子，不全局乱隐；
- *   3. 容器带 data-jf-itemid 幂等，并监听 viewshow / pageshow / hashchange / popstate + MutationObserver。
+ * 性能与防泄漏策略：
+ *   1. 脚本加载即预取 /v1/config，路由进入详情页即刻并发拉取评分，不等待 DOM 锚点就绪；
+ *   2. 内存 Map + localStorage 有界 LRU 双级缓存：新鲜命中零请求，过期命中先秒渲染再静默校验；
+ *   3. partial 部分结果立即展示并在 1.5s 后静默补刷完整数据，签名未变不重建 DOM；
+ *   4. 无常驻 setInterval；MutationObserver 仅在详情页守护窗口内按需启停，离页或切后台即断开；
+ *   5. 每次请求绑定 AbortController 与单调 requestSeq，切页立即中止旧请求并回收全部定时器。
  */
 (function () {
     'use strict';
@@ -16,16 +18,23 @@
     window.__jellyfinRatingsLoaded = true;
 
     // 兜底版本号：拿到 /v1/config 后用服务端 PluginVersion 覆盖，避免脚本内常量与插件版本漂移
-    var VERSION = '1.2.4';
+    var VERSION = '1.3.0';
     var API = 'Ratings/v1';
     var CONTAINER_CLASS = 'jf-ratings-container';
     var HIDE_SOFT_CLASS = 'jf-hide-soft';
     var HIDE_HARD_CLASS = 'jf-hide-hard';
     var STYLE_ID = 'jf-ratings-style';
-    var SCAN_INTERVAL = 800;
-    var CLIENT_CACHE_TTL = 30 * 60 * 1000;
+
+    var CLIENT_CACHE_MAX = 300;
+    var CLIENT_FRESH_TTL = 10 * 60 * 1000;
+    var CLIENT_STALE_TTL = 24 * 60 * 60 * 1000;
+    var STORAGE_INDEX_KEY = 'jfr:v2:idx';
+    var STORAGE_ITEM_PREFIX = 'jfr:v2:d:';
+
     var BUILTIN_GUARD_MS = 8000;
-    var RETRY_DELAYS = [200, 500, 1200, 2500];
+    var PARTIAL_REFRESH_DELAY = 1500;
+    var OBSERVER_GUARD_MS = 6000;
+    var RETRY_DELAYS = [120, 300, 700, 1500];
     var MAX_ATTEMPTS = 12;
 
     // 详情页元信息盒子：优先只认这两个 class，Jellyfin 各版本都在用
@@ -48,14 +57,31 @@
     var HIDE_HARD = 1;
     var HIDE_SOFT = 2;
 
+    var memoryCache = typeof Map === 'function' ? new Map() : null;
+    var observer = null;
+    var observerActive = false;
+
     var state = {
         config: null,
+        configPromise: null,
+        activeItemId: null,
         renderedItemId: null,
+        renderedSig: null,
         pendingItemId: null,
         warnedItemId: null,
-        lastData: null,
+        dataItemId: null,
+        currentData: null,
+        partialRefreshed: false,
         attempts: 0,
-        attemptItemId: null
+        requestSeq: 0,
+        abortController: null,
+        timers: {
+            scan: null,
+            guard: null,
+            mount: null,
+            partial: null,
+            observerStop: null
+        }
     };
 
     function debug() {
@@ -65,6 +91,94 @@
         var args = Array.prototype.slice.call(arguments);
         args.unshift('[Ratings]');
         console.log.apply(console, args);
+    }
+
+    function clearTimer(name) {
+        var id = state.timers[name];
+        if (id !== null) {
+            window.clearTimeout(id);
+            state.timers[name] = null;
+        }
+    }
+
+    function clearAllTimers() {
+        clearTimer('scan');
+        clearTimer('guard');
+        clearTimer('mount');
+        clearTimer('partial');
+        clearTimer('observerStop');
+    }
+
+    function abortActiveFetch() {
+        if (state.abortController) {
+            try {
+                state.abortController.abort();
+            } catch (e) {
+            }
+            state.abortController = null;
+        }
+        state.pendingItemId = null;
+    }
+
+    function stopObserver() {
+        clearTimer('observerStop');
+        if (observer && observerActive) {
+            try {
+                observer.disconnect();
+            } catch (e) {
+            }
+            observerActive = false;
+        }
+    }
+
+    function scheduleObserverAutoStop() {
+        clearTimer('observerStop');
+        if (!observerActive) {
+            return;
+        }
+        state.timers.observerStop = window.setTimeout(function () {
+            state.timers.observerStop = null;
+            if (!state.activeItemId) {
+                stopObserver();
+                return;
+            }
+            var settled = state.renderedItemId === state.activeItemId
+                && !state.pendingItemId
+                && state.timers.partial === null
+                && !!currentContainer();
+            if (settled) {
+                stopObserver();
+                debug('详情页已稳定，自动断开 MutationObserver');
+            }
+        }, OBSERVER_GUARD_MS);
+    }
+
+    function startObserver() {
+        if (!window.MutationObserver || document.hidden) {
+            return;
+        }
+        var root = document.body || document.documentElement;
+        if (!root) {
+            return;
+        }
+        if (!observer) {
+            observer = new MutationObserver(function () {
+                if (!state.activeItemId || document.hidden) {
+                    stopObserver();
+                    return;
+                }
+                scheduleCheck(80);
+            });
+        }
+        if (!observerActive) {
+            try {
+                observer.observe(root, { childList: true, subtree: true });
+                observerActive = true;
+            } catch (e) {
+                observerActive = false;
+            }
+        }
+        scheduleObserverAutoStop();
     }
 
     function ensureStyle() {
@@ -199,29 +313,49 @@
         if (state.config) {
             return Promise.resolve(state.config);
         }
-        return fetch(apiUrl(API + '/config'), { credentials: 'same-origin', headers: authHeaders() })
+        if (state.configPromise) {
+            return state.configPromise;
+        }
+        state.configPromise = fetch(apiUrl(API + '/config'), { credentials: 'same-origin', headers: authHeaders() })
             .then(function (response) { return response.ok ? response.json() : {}; })
             .then(function (config) {
                 state.config = config || {};
                 if (state.config.pluginVersion) {
                     VERSION = state.config.pluginVersion;
                 }
+                if (window.jellyfinRatings) {
+                    window.jellyfinRatings.version = VERSION;
+                }
                 return state.config;
             })
             .catch(function () {
-                state.config = {};
-                return state.config;
+                state.configPromise = null;
+                return {};
             });
+        return state.configPromise;
+    }
+
+    function configSignature() {
+        var cfg = state.config;
+        if (!cfg) {
+            return '';
+        }
+        var sources = Array.isArray(cfg.sources) ? cfg.sources.join(',') : '';
+        return (cfg.pluginVersion || '') + '|' + (cfg.maxRatingsPerItem || 6) + '|' + sources;
     }
 
     /**
      * 取评分。401 时换 api_key 查询参数再来一次——
      * 某些版本/反代会把 Authorization 头丢掉，留一条可用的退路。
      */
-    function fetchRatings(itemId) {
+    function fetchRatings(itemId, signal) {
         var url = apiUrl(API + '/item/' + itemId);
+        var opts = { credentials: 'same-origin', headers: authHeaders() };
+        if (signal) {
+            opts.signal = signal;
+        }
 
-        return fetch(url, { credentials: 'same-origin', headers: authHeaders() })
+        return fetch(url, opts)
             .then(function (response) {
                 if (response.status !== 401) {
                     return response;
@@ -234,7 +368,11 @@
 
                 debug('数据接口 401，改用 api_key 查询参数重试');
                 var separator = url.indexOf('?') >= 0 ? '&' : '?';
-                return fetch(url + separator + 'api_key=' + encodeURIComponent(token), { credentials: 'same-origin' });
+                var retryOpts = { credentials: 'same-origin' };
+                if (signal) {
+                    retryOpts.signal = signal;
+                }
+                return fetch(url + separator + 'api_key=' + encodeURIComponent(token), retryOpts);
             });
     }
 
@@ -334,41 +472,152 @@
         });
     }
 
-    function cacheStorageKey(itemId) {
-        return 'jfr:v1:' + itemId;
+    function readStorageIndex() {
+        try {
+            var raw = window.localStorage.getItem(STORAGE_INDEX_KEY);
+            if (!raw) {
+                return [];
+            }
+            var parsed = JSON.parse(raw);
+            return Array.isArray(parsed) ? parsed : [];
+        } catch (e) {
+            return [];
+        }
+    }
+
+    function writeStorageIndex(index) {
+        try {
+            window.localStorage.setItem(STORAGE_INDEX_KEY, JSON.stringify(index));
+        } catch (e) {
+        }
+    }
+
+    function removeStorageItem(itemId) {
+        try {
+            window.localStorage.removeItem(STORAGE_ITEM_PREFIX + itemId);
+        } catch (e) {
+        }
+    }
+
+    function touchMemoryCache(itemId, entry) {
+        if (!memoryCache) {
+            return;
+        }
+        if (memoryCache.has(itemId)) {
+            memoryCache.delete(itemId);
+        }
+        memoryCache.set(itemId, entry);
+        while (memoryCache.size > CLIENT_CACHE_MAX) {
+            var oldestKey = memoryCache.keys().next().value;
+            memoryCache.delete(oldestKey);
+        }
+    }
+
+    function evaluateCacheEntry(itemId, entry) {
+        if (!entry || !entry.t || !entry.d) {
+            return null;
+        }
+        var age = Date.now() - entry.t;
+        if (age > CLIENT_STALE_TTL) {
+            if (memoryCache) {
+                memoryCache.delete(itemId);
+            }
+            removeStorageItem(itemId);
+            return null;
+        }
+        var sig = configSignature();
+        var sigMatches = !sig || !entry.sig || entry.sig === sig;
+        var isFresh = age <= CLIENT_FRESH_TTL && !entry.d.partial && sigMatches;
+        return { d: entry.d, isFresh: isFresh };
     }
 
     function readClientCache(itemId) {
+        if (memoryCache && memoryCache.has(itemId)) {
+            var memEntry = memoryCache.get(itemId);
+            var memEval = evaluateCacheEntry(itemId, memEntry);
+            if (memEval) {
+                touchMemoryCache(itemId, memEntry);
+                return memEval;
+            }
+        }
+
         try {
-            var raw = window.sessionStorage.getItem(cacheStorageKey(itemId));
+            var raw = window.localStorage.getItem(STORAGE_ITEM_PREFIX + itemId);
             if (!raw) {
                 return null;
             }
             var parsed = JSON.parse(raw);
-            if (!parsed || !parsed.t || !parsed.d) {
+            var evaluated = evaluateCacheEntry(itemId, parsed);
+            if (!evaluated) {
                 return null;
             }
-            if (Date.now() - parsed.t > CLIENT_CACHE_TTL) {
-                window.sessionStorage.removeItem(cacheStorageKey(itemId));
-                return null;
-            }
-            return parsed.d;
+            touchMemoryCache(itemId, parsed);
+            return evaluated;
         } catch (e) {
             return null;
         }
     }
 
     function writeClientCache(itemId, data) {
+        if (!data || !data.ratings || !data.ratings.length || data.partial === true) {
+            return;
+        }
+
+        var entry = { t: Date.now(), sig: configSignature(), d: data };
+        touchMemoryCache(itemId, entry);
+
+        var serialized;
         try {
-            if (!data || !data.ratings || !data.ratings.length) {
-                return;
-            }
-            window.sessionStorage.setItem(
-                cacheStorageKey(itemId),
-                JSON.stringify({ t: Date.now(), d: data })
-            );
+            serialized = JSON.stringify(entry);
         } catch (e) {
-            // 隐私模式 / 配额已满：忽略
+            return;
+        }
+
+        var index = readStorageIndex();
+        var existingPos = index.indexOf(itemId);
+        if (existingPos >= 0) {
+            index.splice(existingPos, 1);
+        }
+        index.push(itemId);
+
+        while (index.length > CLIENT_CACHE_MAX) {
+            var evicted = index.shift();
+            if (evicted) {
+                removeStorageItem(evicted);
+            }
+        }
+
+        try {
+            window.localStorage.setItem(STORAGE_ITEM_PREFIX + itemId, serialized);
+            writeStorageIndex(index);
+        } catch (e) {
+            // 存储配额满时淘汰最旧的一批并重试一次；隐私模式静默忽略
+            try {
+                var dropCount = Math.min(50, Math.max(1, index.length - 1));
+                for (var i = 0; i < dropCount; i++) {
+                    var dropped = index.shift();
+                    if (dropped && dropped !== itemId) {
+                        removeStorageItem(dropped);
+                    }
+                }
+                window.localStorage.setItem(STORAGE_ITEM_PREFIX + itemId, serialized);
+                writeStorageIndex(index);
+            } catch (retryError) {
+            }
+        }
+    }
+
+    function clearClientCache() {
+        if (memoryCache) {
+            memoryCache.clear();
+        }
+        var index = readStorageIndex();
+        for (var i = 0; i < index.length; i++) {
+            removeStorageItem(index[i]);
+        }
+        try {
+            window.localStorage.removeItem(STORAGE_INDEX_KEY);
+        } catch (e) {
         }
     }
 
@@ -388,6 +637,20 @@
         return null;
     }
 
+    function ratingSignature(data, config) {
+        var ratings = (data && data.ratings) || [];
+        var limit = Math.max(1, Math.min((config && config.maxRatingsPerItem) || 6, 20));
+        var badges = (data && data.badges) || [];
+        var parts = [];
+        var count = Math.min(ratings.length, limit);
+        for (var i = 0; i < count; i++) {
+            var r = ratings[i];
+            var logo = badgeLogo(r.source, badges) || r.logo || '';
+            parts.push((r.source || '') + ':' + (r.display || '') + ':' + logo);
+        }
+        return parts.join('|') + '#' + ((data && data.message) || '');
+    }
+
     /**
      * 渲染并返回是否真的显示出来了。
      * 返回 false 时调用方不得隐藏内置评分——否则会出现「原始评分没了、插件评分也没出现」。
@@ -398,6 +661,22 @@
         }
 
         var config = state.config || {};
+        var sig = ratingSignature(data, config);
+
+        // 已经在当前可见盒子内渲染过相同内容：跳过 DOM 重建，避免后台校验引发二次闪烁
+        var existingVisible = currentContainer();
+        if (existingVisible
+            && existingVisible.getAttribute('data-jf-itemid') === itemId
+            && state.renderedItemId === itemId
+            && state.renderedSig === sig
+            && (!anchor.box || anchor.box.contains(existingVisible))) {
+            var alreadyHasData = existingVisible.querySelector('img') !== null;
+            if (config.hideBuiltInRatings !== false) {
+                setBuiltInHidden(anchor.box || document, alreadyHasData ? HIDE_HARD : 0);
+            }
+            return true;
+        }
+
         var container = ensureContainer(anchor, itemId);
         container.innerHTML = '';
 
@@ -442,6 +721,7 @@
         if (container.childElementCount === 0) {
             container.remove();
             setBuiltInHidden(anchor.box || document, 0);
+            state.renderedSig = sig;
             return true;
         }
 
@@ -456,17 +736,18 @@
             setBuiltInHidden(anchor.box || document, hasData ? HIDE_HARD : 0);
         }
 
+        state.renderedSig = sig;
         debug('渲染完成', { count: container.childElementCount, box: !!anchor.box });
         return true;
     }
 
-    function clearRendered() {
+    function clearRenderedContainers() {
         Array.prototype.forEach.call(document.querySelectorAll('.' + CONTAINER_CLASS), function (node) {
             node.remove();
         });
         setBuiltInHidden(document, 0);
         state.renderedItemId = null;
-        state.pendingItemId = null;
+        state.renderedSig = null;
     }
 
     function warnOnce(itemId, message, extra) {
@@ -482,22 +763,22 @@
      * 详情页在条目数据加载完后还会重绘一次，首帧插进去的节点可能被丢掉，
      * 这类「数据有、位置没了」的情况全部由这里兜住。
      */
-    function mount(itemId, data, attempt) {
-        if (state.attemptItemId !== itemId) {
-            state.attemptItemId = itemId;
-            state.attempts = 0;
+    function tryMount(itemId, attempt) {
+        clearTimer('mount');
+        if (state.activeItemId !== itemId || currentItemId() !== itemId) {
+            return;
         }
-
-        if (currentItemId() !== itemId) {
+        if (state.dataItemId !== itemId || !state.currentData) {
             return;
         }
 
         state.attempts = attempt;
 
         var anchor = findAnchor();
-        if (render(data, anchor, itemId)) {
+        if (render(state.currentData, anchor, itemId)) {
             state.renderedItemId = itemId;
             state.attempts = 0;
+            scheduleObserverAutoStop();
             return;
         }
 
@@ -512,68 +793,48 @@
         }
 
         var delay = RETRY_DELAYS[Math.min(attempt, RETRY_DELAYS.length - 1)];
-        window.setTimeout(function () {
-            mount(itemId, data, attempt + 1);
+        state.timers.mount = window.setTimeout(function () {
+            state.timers.mount = null;
+            tryMount(itemId, attempt + 1);
         }, delay);
     }
 
-    function scan() {
-        var itemId = currentItemId();
-        if (!itemId) {
+    function startFetch(itemId, background) {
+        if (state.activeItemId !== itemId || currentItemId() !== itemId) {
             return;
         }
 
-        var box = getActiveDetailsBox();
-        var visibleContainer = currentContainer();
+        abortActiveFetch();
+        clearTimer('guard');
+        clearTimer('partial');
 
-        // 已经渲染在「看得见的盒子里」才算数；
-        // 容器插在隐藏/已翻页的盒子里时要重来。
-        if (state.renderedItemId === itemId && visibleContainer) {
-            var containerBox = visibleContainer.closest ? visibleContainer.closest(BOX_SELECTOR) : null;
-            if (!box || !containerBox || containerBox === box || isVisible(containerBox)) {
-                return;
-            }
-        }
-
-        if (visibleContainer || state.renderedItemId === itemId) {
-            clearRendered();
-        } else {
-            dropInvisibleContainers();
-        }
-
-        if (state.pendingItemId === itemId) {
-            return;
-        }
-
-        var anchor = findAnchor();
-        if (!anchor) {
-            warnOnce(itemId, '找到了条目但没有定位到详情页元信息区，无法插入评分。请把这条信息反馈给插件作者：', {
-                url: location.href,
-                boxes: document.querySelectorAll(BOX_SELECTOR).length
-            });
-            return;
-        }
-
+        var seq = ++state.requestSeq;
         state.pendingItemId = itemId;
-        debug('开始取数', itemId, 'box=' + !!anchor.box);
 
-        var local = state.lastData && state.lastData.itemId === itemId ? state.lastData : readClientCache(itemId);
-        if (local) {
-            mount(itemId, local, 0);
-        } else if ((state.config || {}).hideBuiltInRatings !== false) {
-            setBuiltInHidden(anchor.box || document, HIDE_SOFT);
+        var controller = typeof AbortController === 'function' ? new AbortController() : null;
+        state.abortController = controller;
+
+        if (!background) {
+            var anchor = findAnchor();
+            if (anchor && (state.config || {}).hideBuiltInRatings !== false) {
+                setBuiltInHidden(anchor.box || document, HIDE_SOFT);
+            }
+            // 兜底：接口异常或超时时不能让原生评分一直不可见
+            state.timers.guard = window.setTimeout(function () {
+                state.timers.guard = null;
+                if (state.requestSeq === seq && state.pendingItemId === itemId && !currentContainer()) {
+                    setBuiltInHidden(document, 0);
+                }
+            }, BUILTIN_GUARD_MS);
         }
 
-        // 兜底：接口异常/超时时不能让原生评分一直不可见
-        var guard = window.setTimeout(function () {
-            guard = null;
-            if (state.pendingItemId === itemId && !currentContainer()) {
-                setBuiltInHidden(document, 0);
-            }
-        }, BUILTIN_GUARD_MS);
+        debug(background ? '后台校验评分' : '立即并发取数', itemId);
 
-        Promise.all([loadConfig(), fetchRatings(itemId)])
+        Promise.all([loadConfig(), fetchRatings(itemId, controller ? controller.signal : null)])
             .then(function (results) {
+                if (seq !== state.requestSeq || state.activeItemId !== itemId || currentItemId() !== itemId) {
+                    return null;
+                }
                 var response = results[1];
                 if (!response || !response.ok) {
                     debug('数据接口返回非 2xx', response && response.status);
@@ -582,64 +843,210 @@
                 return response.json();
             })
             .then(function (data) {
+                if (seq !== state.requestSeq || state.activeItemId !== itemId || currentItemId() !== itemId) {
+                    return;
+                }
+                state.abortController = null;
                 state.pendingItemId = null;
-                window.clearTimeout(guard);
+                clearTimer('guard');
+
                 if (!data) {
                     if (!currentContainer()) {
                         setBuiltInHidden(document, 0);
                     }
+                    scheduleObserverAutoStop();
                     return;
                 }
 
-                state.lastData = data;
+                state.dataItemId = itemId;
+                state.currentData = data;
+
+                if (data.partial === true) {
+                    tryMount(itemId, 0);
+                    if (!state.partialRefreshed) {
+                        state.partialRefreshed = true;
+                        state.timers.partial = window.setTimeout(function () {
+                            state.timers.partial = null;
+                            if (state.activeItemId === itemId && currentItemId() === itemId) {
+                                startFetch(itemId, true);
+                            }
+                        }, PARTIAL_REFRESH_DELAY);
+                    }
+                    return;
+                }
+
                 writeClientCache(itemId, data);
-                mount(itemId, data, 0);
+                tryMount(itemId, 0);
             })
             .catch(function (error) {
+                if (seq !== state.requestSeq) {
+                    return;
+                }
+                state.abortController = null;
                 state.pendingItemId = null;
-                window.clearTimeout(guard);
-                debug('取数失败', error);
-                // 已经渲染成功的话不要把内置评分放回来（会变成两套评分并存）
+                clearTimer('guard');
+                if (!error || error.name !== 'AbortError') {
+                    debug('取数失败', error);
+                }
                 if (!currentContainer()) {
                     setBuiltInHidden(document, 0);
                 }
+                scheduleObserverAutoStop();
             });
     }
 
-    var scanTimer = null;
-
-    function scheduleScan(delay) {
-        if (scanTimer) {
-            return;
-        }
-        scanTimer = window.setTimeout(function () {
-            scanTimer = null;
-            scan();
-        }, typeof delay === 'number' ? delay : 120);
+    function leaveDetailsPage() {
+        state.requestSeq++;
+        abortActiveFetch();
+        clearAllTimers();
+        stopObserver();
+        clearRenderedContainers();
+        state.activeItemId = null;
+        state.dataItemId = null;
+        state.currentData = null;
+        state.partialRefreshed = false;
+        state.attempts = 0;
     }
 
-    // Jellyfin Web 的视图切换事件（比只监听 hashchange 可靠）
-    document.addEventListener('viewshow', function () { scheduleScan(60); });
-    document.addEventListener('pageshow', function () { scheduleScan(60); });
+    function enterDetailsPage(itemId) {
+        state.requestSeq++;
+        abortActiveFetch();
+        clearAllTimers();
+        clearRenderedContainers();
+
+        state.activeItemId = itemId;
+        state.dataItemId = null;
+        state.currentData = null;
+        state.partialRefreshed = false;
+        state.attempts = 0;
+
+        startObserver();
+
+        var cached = readClientCache(itemId);
+        if (cached) {
+            state.dataItemId = itemId;
+            state.currentData = cached.d;
+            tryMount(itemId, 0);
+            if (!cached.isFresh) {
+                startFetch(itemId, true);
+            }
+            return;
+        }
+
+        // 路由切换即刻发起网络请求，不等待 .itemMiscInfo 出现
+        startFetch(itemId, false);
+    }
+
+    function checkCurrentPage() {
+        if (document.hidden) {
+            stopObserver();
+            return;
+        }
+
+        var itemId = currentItemId();
+        if (!itemId) {
+            if (state.activeItemId !== null || observerActive || currentContainer()) {
+                leaveDetailsPage();
+            }
+            return;
+        }
+
+        if (itemId !== state.activeItemId) {
+            enterDetailsPage(itemId);
+            return;
+        }
+
+        // 同一详情页：检查是否被 Jellyfin 重绘清掉了容器
+        var box = getActiveDetailsBox();
+        var visibleContainer = currentContainer();
+        if (state.renderedItemId === itemId && visibleContainer) {
+            var containerBox = visibleContainer.closest ? visibleContainer.closest(BOX_SELECTOR) : null;
+            if (!box || !containerBox || containerBox === box || isVisible(containerBox)) {
+                scheduleObserverAutoStop();
+                return;
+            }
+        }
+
+        dropInvisibleContainers();
+        state.renderedItemId = null;
+        state.renderedSig = null;
+
+        if (state.dataItemId === itemId && state.currentData) {
+            tryMount(itemId, 0);
+            return;
+        }
+
+        // 正在取数期间如果新锚点刚刚出现，补上软隐藏避免先闪原生评分
+        if (state.pendingItemId === itemId) {
+            var anchor = findAnchor();
+            if (anchor && (state.config || {}).hideBuiltInRatings !== false) {
+                setBuiltInHidden(anchor.box || document, HIDE_SOFT);
+            }
+            return;
+        }
+
+        startFetch(itemId, false);
+    }
+
+    function scheduleCheck(delay) {
+        if (state.timers.scan !== null) {
+            return;
+        }
+        state.timers.scan = window.setTimeout(function () {
+            state.timers.scan = null;
+            checkCurrentPage();
+        }, typeof delay === 'number' ? delay : 60);
+    }
+
+    function hookHistoryNavigation() {
+        if (!window.history) {
+            return;
+        }
+        ['pushState', 'replaceState'].forEach(function (method) {
+            var original = window.history[method];
+            if (typeof original !== 'function') {
+                return;
+            }
+            window.history[method] = function () {
+                var result = original.apply(this, arguments);
+                scheduleCheck(30);
+                return result;
+            };
+        });
+    }
+
+    // Jellyfin Web 的视图切换与路由事件
+    document.addEventListener('viewshow', function () {
+        if (currentItemId()) {
+            startObserver();
+        }
+        scheduleCheck(30);
+    });
+    document.addEventListener('pageshow', function () {
+        if (currentItemId()) {
+            startObserver();
+        }
+        scheduleCheck(30);
+    });
 
     window.addEventListener('hashchange', function () {
-        clearRendered();
-        scheduleScan(120);
+        scheduleCheck(20);
     });
 
     window.addEventListener('popstate', function () {
-        clearRendered();
-        scheduleScan(120);
+        scheduleCheck(20);
     });
 
-    if (window.MutationObserver) {
-        // 无条件重扫：同一条目也会被 Jellyfin 重绘（占位 → 完整数据），
-        // 只比较 itemId 会漏掉这类「容器被换掉」的情况。
-        var observer = new MutationObserver(function () {
-            scheduleScan(150);
-        });
-        observer.observe(document.documentElement, { childList: true, subtree: true });
-    }
+    document.addEventListener('visibilitychange', function () {
+        if (document.hidden) {
+            stopObserver();
+            clearTimer('scan');
+            clearTimer('mount');
+        } else if (currentItemId()) {
+            startObserver();
+            scheduleCheck(60);
+        }
+    });
 
     window.jellyfinRatings = {
         version: VERSION,
@@ -650,24 +1057,34 @@
                 version: VERSION,
                 url: location.href,
                 itemId: currentItemId(),
+                activeItemId: state.activeItemId,
                 boxes: document.querySelectorAll(BOX_SELECTOR).length,
                 activeBox: !!box,
                 container: !!container,
                 containerInActiveBox: !!(box && container && box.contains(container)),
                 renderedItemId: state.renderedItemId,
                 pendingItemId: state.pendingItemId,
+                observerActive: observerActive,
+                memoryCacheSize: memoryCache ? memoryCache.size : 0,
                 attempts: state.attempts,
                 apiBase: apiUrl(API)
             };
         },
         rescan: function () {
-            clearRendered();
-            scan();
-        }
+            var itemId = currentItemId();
+            if (!itemId) {
+                leaveDetailsPage();
+                return;
+            }
+            state.activeItemId = null;
+            enterDetailsPage(itemId);
+        },
+        clearClientCache: clearClientCache
     };
 
     ensureStyle();
-    window.setInterval(scan, SCAN_INTERVAL);
-    scheduleScan(0);
+    hookHistoryNavigation();
+    loadConfig();
+    scheduleCheck(0);
     debug('client v' + VERSION + ' 已加载');
 })();

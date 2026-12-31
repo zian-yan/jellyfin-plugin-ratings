@@ -35,6 +35,21 @@ public class RatingsController : ControllerBase
 
     private static readonly ConcurrentDictionary<string, byte[]> LogoCache = new(StringComparer.OrdinalIgnoreCase);
 
+    private static readonly Lazy<byte[]> ClientScriptBytes = new(() =>
+    {
+        var assembly = typeof(Plugin).Assembly;
+        const string ResourceName = "Jellyfin.Plugin.Ratings.Web.client.ratings-client.js";
+        using var stream = assembly.GetManifestResourceStream(ResourceName);
+        if (stream is null)
+        {
+            return Array.Empty<byte>();
+        }
+
+        using var memory = new MemoryStream();
+        stream.CopyTo(memory);
+        return memory.ToArray();
+    }, LazyThreadSafetyMode.ExecutionAndPublication);
+
     /// <summary>401 告警的节流时间戳（Environment.TickCount64）。</summary>
     private static long _lastAuthWarning;
 
@@ -112,9 +127,9 @@ public class RatingsController : ControllerBase
             return NotFound(new { error = "item not found", itemId });
         }
 
-        var query = BuildQuery(item, season, episode);
+        var query = RatingQueryBuilder.FromItem(item, _libraryManager, _logger, season, episode);
         var response = await _aggregator.GetAsync(query, config, cancellationToken).ConfigureAwait(false);
-        return Content(JsonSerializer.Serialize(response, JsonOptions), "application/json");
+        return JsonBytes(response);
     }
 
     /// <summary>直接按 Provider ID 查询，适合无媒体库条目或第三方集成。</summary>
@@ -148,7 +163,7 @@ public class RatingsController : ControllerBase
         };
 
         var response = await _aggregator.GetAsync(query, config, cancellationToken).ConfigureAwait(false);
-        return Content(JsonSerializer.Serialize(response, JsonOptions), "application/json");
+        return JsonBytes(response);
     }
 
     /// <summary>前端脚本用的展示配置（不含任何密钥）。</summary>
@@ -174,21 +189,36 @@ public class RatingsController : ControllerBase
     /// <summary>前端脚本本体（嵌入资源），供自动注入或手动 <c>&lt;script&gt;</c> 引用。</summary>
     [HttpGet("v1/client.js")]
     [AllowAnonymous]
-    public IActionResult GetClientScript()
+    public IActionResult GetClientScript([FromQuery] string? v = null)
     {
-        var assembly = typeof(Plugin).Assembly;
-        const string ResourceName = "Jellyfin.Plugin.Ratings.Web.client.ratings-client.js";
-
-        using var stream = assembly.GetManifestResourceStream(ResourceName);
-        if (stream is null)
+        var bytes = ClientScriptBytes.Value;
+        if (bytes.Length == 0)
         {
-            _logger.LogError("[Ratings] 客户端脚本资源缺失: {Resource}", ResourceName);
+            _logger.LogError("[Ratings] 客户端脚本资源缺失: Jellyfin.Plugin.Ratings.Web.client.ratings-client.js");
             return NotFound("client script not packaged");
         }
 
-        using var reader = new StreamReader(stream);
-        Response.Headers["Cache-Control"] = "public, max-age=300";
-        return Content(reader.ReadToEnd(), "application/javascript; charset=utf-8");
+        Response.Headers["Cache-Control"] = !string.IsNullOrWhiteSpace(v)
+            ? "public, max-age=604800, immutable"
+            : "public, max-age=300";
+        return File(bytes, "application/javascript; charset=utf-8");
+    }
+
+    /// <summary>清空服务端内存与磁盘评分缓存（仅管理员可用）。</summary>
+    [HttpPost("v1/cache/clear")]
+    [Authorize(Policy = "RequiresElevation")]
+    public async Task<IActionResult> ClearCache(CancellationToken cancellationToken)
+    {
+        await _aggregator.Cache.EnsureLoadedAsync(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
+        var cleared = _aggregator.Cache.Clear();
+        _aggregator.Wikidata.Clear();
+        await _aggregator.Cache.FlushAsync(force: true).ConfigureAwait(false);
+
+        return JsonBytes(new
+        {
+            cleared,
+            remaining = _aggregator.Cache.Count
+        });
     }
 
     /// <summary>来源 logo（嵌入资源，离线可用，不依赖 CDN）。</summary>
@@ -272,9 +302,10 @@ public class RatingsController : ControllerBase
                 hint = "登录后（或带 API Key）可查看各数据源健康度与限流统计"
             };
 
-            return Content(JsonSerializer.Serialize(minimal, JsonOptions), "application/json");
+            return JsonBytes(minimal);
         }
 
+        var stats = _aggregator.Cache.GetStats();
         var payload = new
         {
             plugin = "Jellyfin.Plugin.Ratings",
@@ -288,9 +319,21 @@ public class RatingsController : ControllerBase
             lastIndexRequest = RatingsRuntimeState.LastIndex,
             webInjectionEnabled = config.EnableWebInjection,
             cacheEntries = _aggregator.Cache.Count,
+            cacheMaxEntries = _aggregator.Cache.MaxEntries,
+            cacheRetentionDays = _aggregator.Cache.RetentionDays,
             cachePersistent = _aggregator.Cache.Persistent,
             // 只暴露文件名，避免把服务器绝对路径泄露给调用方
             cacheFile = _aggregator.Cache.FilePath is { } file ? Path.GetFileName(file) : null,
+            cacheStats = new
+            {
+                freshHits = stats.FreshHits,
+                staleHits = stats.StaleHits,
+                negativeHits = stats.NegativeHits,
+                misses = stats.Misses
+            },
+            sourcesFingerprint = config.ComputeSourcesFingerprint(),
+            wikidataCacheEntries = _aggregator.Wikidata.Count,
+            inFlightCount = _aggregator.InFlightCount,
             rateLimitPerMinute = config.RateLimitPerMinute,
             throttledClients = _throttle.TrackedClients,
             sources = new
@@ -306,8 +349,11 @@ public class RatingsController : ControllerBase
             health = _aggregator.Health.Snapshot()
         };
 
-        return Content(JsonSerializer.Serialize(payload, JsonOptions), "application/json");
+        return JsonBytes(payload);
     }
+
+    private IActionResult JsonBytes<T>(T value)
+        => File(JsonSerializer.SerializeToUtf8Bytes(value, JsonOptions), "application/json; charset=utf-8");
 
     private static string[] BuildEnabledSources(Configuration.PluginConfiguration config)
     {
@@ -413,68 +459,6 @@ public class RatingsController : ControllerBase
 
         var remote = HttpContext?.Connection?.RemoteIpAddress?.ToString();
         return "ip:" + (string.IsNullOrEmpty(remote) ? "unknown" : remote);
-    }
-
-    /// <summary>
-    /// 从媒体库条目推导查询参数。剧集/分集需要回溯到 Series 上取 TMDb ID，
-    /// 再用 IndexNumber/ParentIndexNumber 拼出 TMDb 的分集地址。
-    /// </summary>
-    private RatingQuery BuildQuery(BaseItem item, int? seasonOverride, int? episodeOverride)
-    {
-        var mediaType = item is Series or Season or Episode ? "show" : "movie";
-        int? season = seasonOverride;
-        int? episode = episodeOverride;
-
-        BaseItem providerSource = item;
-
-        if (item is Episode episodeItem)
-        {
-            season ??= episodeItem.ParentIndexNumber;
-            episode ??= episodeItem.IndexNumber;
-            providerSource = ResolveSeries(episodeItem.SeriesId) ?? item;
-        }
-        else if (item is Season seasonItem)
-        {
-            season ??= seasonItem.IndexNumber;
-            providerSource = ResolveSeries(seasonItem.SeriesId) ?? item;
-        }
-
-        var tmdbId = RatingQuery.SanitizeId(
-            JellyfinCompat.GetProviderId(providerSource, MediaBrowser.Model.Entities.MetadataProvider.Tmdb)
-            ?? JellyfinCompat.GetProviderId(item, MediaBrowser.Model.Entities.MetadataProvider.Tmdb));
-        var imdbId = RatingQuery.SanitizeId(
-            JellyfinCompat.GetProviderId(providerSource, MediaBrowser.Model.Entities.MetadataProvider.Imdb)
-            ?? JellyfinCompat.GetProviderId(item, MediaBrowser.Model.Entities.MetadataProvider.Imdb));
-
-        return new RatingQuery
-        {
-            ItemId = item.Id,
-            MediaType = mediaType,
-            TmdbId = tmdbId,
-            ImdbId = imdbId,
-            Title = item.Name,
-            Year = item.ProductionYear,
-            Season = mediaType == "show" ? season : null,
-            Episode = episode
-        };
-    }
-
-    private BaseItem? ResolveSeries(Guid seriesId)
-    {
-        if (seriesId == Guid.Empty)
-        {
-            return null;
-        }
-
-        try
-        {
-            return _libraryManager.GetItemById(seriesId);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "[Ratings] 回溯剧集失败 {SeriesId}", seriesId);
-            return null;
-        }
     }
 }
 

@@ -104,7 +104,7 @@ public sealed class AniListSource : IRatingSource
 
         if (!response.Ok)
         {
-            return SourceResult.Failed($"anilist: HTTP {response.Status} {response.Error}".Trim());
+            return SourceResult.Failed($"anilist: HTTP {response.Status} {response.Error}".Trim(), response.Status);
         }
 
         try

@@ -41,7 +41,7 @@ public sealed class KinopoiskSource : IRatingSource
 
         if (!response.Ok)
         {
-            return SourceResult.Failed($"kinopoisk: HTTP {response.Status} {response.Error}".Trim());
+            return SourceResult.Failed($"kinopoisk: HTTP {response.Status} {response.Error}".Trim(), response.Status);
         }
 
         try

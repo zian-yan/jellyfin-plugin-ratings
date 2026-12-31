@@ -1,4 +1,5 @@
 using Jellyfin.Plugin.Ratings.Core;
+using Jellyfin.Plugin.Ratings.Sources;
 using Jellyfin.Plugin.Ratings.Web;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller;
@@ -20,6 +21,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         JellyfinCompat.Initialize(applicationHost);
 
         serviceCollection.AddSingleton<RatingsHttp>();
+        serviceCollection.AddSingleton<WikidataHelper>();
         // 用工厂注册：IApplicationPaths 取不到时退化为纯内存缓存，不让插件起不来
         serviceCollection.AddSingleton(sp => new RatingCache(
             sp.GetService<IApplicationPaths>(),

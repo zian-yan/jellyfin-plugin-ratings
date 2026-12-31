@@ -16,27 +16,62 @@ namespace Jellyfin.Plugin.Ratings.Core;
 /// 评分聚合器：并行抓取、单点缓存、单源失败隔离与健康度熔断。
 /// 分三段推进——补 IMDb ID（Wave 0）、MDBList 主数据（Wave 1）、增强源（Wave 2，超出宽限期先返回已有结果）。
 /// </summary>
-public sealed class RatingAggregator
+public sealed class RatingAggregator : IDisposable
 {
     /// <summary>宽限期超时后先返回的部分结果，缓存的存活时间（分钟）。</summary>
     private const int PartialCacheMinutes = 1;
 
+    /// <summary>空评分结果的短时内存负缓存时长（分钟），避免上游瞬时异常锁死整段 CacheMinutes。</summary>
+    private const int NegativeCacheMinutes = 3;
+
+    /// <summary>后台 stale 刷新并发上限与排队上限，防止缓存集体过期时雪崩。</summary>
+    private const int MaxBackgroundRevalidations = 4;
+    private const int MaxPendingRevalidations = 16;
+
     private readonly RatingsHttp _http;
     private readonly RatingCache _cache;
     private readonly SourceHealth _health;
-    private readonly SourceRegistry _registry = new();
+    private readonly SourceRegistry _registry;
+    private readonly WikidataHelper _wikidata;
     private readonly ILogger<RatingAggregator> _logger;
     private readonly ConcurrentDictionary<string, Lazy<Task<RatingsResponse>>> _inFlight = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _backgroundGate = new(MaxBackgroundRevalidations, MaxBackgroundRevalidations);
+    private readonly CancellationTokenSource _shutdownCts = new();
+    private int _pendingRevalidations;
+    private int _disposed;
 
     public RatingAggregator(
         RatingsHttp http,
         RatingCache cache,
         SourceHealth health,
         ILogger<RatingAggregator> logger)
+        : this(http, cache, health, logger, new WikidataHelper(http), new SourceRegistry())
+    {
+    }
+
+    public RatingAggregator(
+        RatingsHttp http,
+        RatingCache cache,
+        SourceHealth health,
+        WikidataHelper wikidata,
+        ILogger<RatingAggregator> logger)
+        : this(http, cache, health, logger, wikidata, new SourceRegistry())
+    {
+    }
+
+    internal RatingAggregator(
+        RatingsHttp http,
+        RatingCache cache,
+        SourceHealth health,
+        ILogger<RatingAggregator> logger,
+        WikidataHelper wikidata,
+        SourceRegistry registry)
     {
         _http = http;
         _cache = cache;
         _health = health;
+        _wikidata = wikidata;
+        _registry = registry;
         _logger = logger;
     }
 
@@ -44,81 +79,142 @@ public sealed class RatingAggregator
 
     public RatingCache Cache => _cache;
 
+    public WikidataHelper Wikidata => _wikidata;
+
+    public int InFlightCount => _inFlight.Count;
+
     public async Task<RatingsResponse> GetAsync(RatingQuery query, PluginConfiguration config, CancellationToken cancellationToken)
     {
-        // 兜底白名单：Provider ID 会拼进外部 URL，非法值直接丢弃，避免路径注入
-        query.TmdbId = RatingQuery.SanitizeId(query.TmdbId);
-        query.ImdbId = RatingQuery.SanitizeId(query.ImdbId);
+        // 使用副本工作，避免就地改写调用方传入的 RatingQuery
+        var workQuery = query.Clone();
+        workQuery.TmdbId = RatingQuery.SanitizeId(workQuery.TmdbId);
+        workQuery.ImdbId = RatingQuery.SanitizeId(workQuery.ImdbId);
 
         // 磁盘缓存是后台加载的：最多等 300ms，等不到就按空缓存继续（最坏是多打一次外部接口），
         // 绝不把「读完整个缓存文件」的耗时压到请求线程上
         await _cache.EnsureLoadedAsync(TimeSpan.FromMilliseconds(300), cancellationToken).ConfigureAwait(false);
 
-        if (!query.HasAnyId)
+        if (!workQuery.HasAnyId)
         {
             return new RatingsResponse
             {
-                ItemId = query.ItemId,
-                MediaType = query.MediaType,
-                Title = query.Title,
+                ItemId = workQuery.ItemId,
+                MediaType = workQuery.MediaType,
+                Title = workQuery.Title,
                 Message = "该条目没有 TMDb / IMDb Provider ID，无法获取外部评分"
             };
         }
 
-        var key = query.CacheKey();
+        var key = workQuery.CacheKey();
+        var fingerprint = config.ComputeSourcesFingerprint();
 
-        if (_cache.TryGet(key, out var cached) && cached is not null)
+        if (_cache.TryGet(key, fingerprint, out var cached) && cached is not null)
         {
-            cached.FromCache = true;
-            return cached;
+            var copy = Clone(cached, fromCache: true);
+            copy.ItemId ??= workQuery.ItemId;
+            return copy;
         }
 
-        // 过期旧值：先返回，再后台刷新。详情页不必等外部接口返回。
-        if (_cache.TryGetStale(key, out var stale, out var fetchedAt) && stale is not null)
+        // 过期或配置指纹变更的旧值：先返回，再后台刷新。详情页不必等外部接口返回。
+        if (_cache.TryGetStale(key, fingerprint, out var stale, out var fetchedAt) && stale is not null)
         {
-            stale.FromCache = true;
             var ageMinutes = (int)(DateTimeOffset.UtcNow - fetchedAt).TotalMinutes;
             _logger.LogDebug("[Ratings] 命中过期缓存（{Age} 分钟前），后台刷新: {Key}", ageMinutes, key);
-            _ = RevalidateAsync(query, config, key);
-            return stale;
+            if (!_inFlight.ContainsKey(key) && Volatile.Read(ref _disposed) == 0)
+            {
+                _ = RevalidateAsync(workQuery, config, key, fingerprint);
+            }
+
+            var copy = Clone(stale, fromCache: true);
+            copy.ItemId ??= workQuery.ItemId;
+            return copy;
         }
 
+        _cache.RecordMiss();
+
         // 同一个条目被并发打开（多人同时浏览、前端重复扫描）时只发一轮外部请求。
-        // 共享任务用 CancellationToken.None 跑：某个调用方取消或关页，不该把其他人的结果一起打断
-        return await AwaitSharedAsync(query, config, key).WaitAsync(cancellationToken).ConfigureAwait(false);
+        // 共享任务绑定停机令牌而非单个调用方令牌：某个调用方关页不打断其他人，但宿主关闭时会统一取消。
+        var fresh = await AwaitSharedAsync(workQuery, config, key, fingerprint).WaitAsync(cancellationToken).ConfigureAwait(false);
+        return Clone(fresh, fromCache: false);
     }
 
     /// <summary>取得（或加入）该条目正在进行的那次抓取。</summary>
-    private async Task<RatingsResponse> AwaitSharedAsync(RatingQuery query, PluginConfiguration config, string key)
+    private Task<RatingsResponse> AwaitSharedAsync(
+        RatingQuery query,
+        PluginConfiguration config,
+        string key,
+        string fingerprint)
     {
+        Lazy<Task<RatingsResponse>>? created = null;
         var lazy = _inFlight.GetOrAdd(
             key,
-            _ => new Lazy<Task<RatingsResponse>>(
-                () => BuildAsync(query, config, key, CancellationToken.None),
-                LazyThreadSafetyMode.ExecutionAndPublication));
+            _ =>
+            {
+                created = new Lazy<Task<RatingsResponse>>(
+                    () => RunBuildAndReleaseAsync(query, config, key, fingerprint, created!),
+                    LazyThreadSafetyMode.ExecutionAndPublication);
+                return created;
+            });
 
-        // 占位只在任务真正结束后摘除：等待方取消就摘，会让后来者以为没人抓过而重复请求
-        _ = lazy.Value.ContinueWith(
-            _ => ReleaseInFlight(key, lazy),
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
-
-        return await lazy.Value.ConfigureAwait(false);
+        return lazy.Value;
     }
 
-    /// <summary>
-    /// 后台刷新过期缓存。不占用调用方请求，失败也不影响已经返回的旧数据。
-    /// </summary>
-    private async Task RevalidateAsync(RatingQuery query, PluginConfiguration config, string key)
+    private async Task<RatingsResponse> RunBuildAndReleaseAsync(
+        RatingQuery query,
+        PluginConfiguration config,
+        string key,
+        string fingerprint,
+        Lazy<Task<RatingsResponse>> self)
     {
         try
         {
-            await AwaitSharedAsync(query, config, key).ConfigureAwait(false);
+            return await BuildAsync(query, config, key, fingerprint, _shutdownCts.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseInFlight(key, self);
+        }
+    }
+
+    /// <summary>
+    /// 后台刷新过期缓存。受并发与排队上限约束，失败不影响已经返回的旧数据。
+    /// </summary>
+    private async Task RevalidateAsync(RatingQuery query, PluginConfiguration config, string key, string fingerprint)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        if (Interlocked.Increment(ref _pendingRevalidations) > MaxPendingRevalidations)
+        {
+            Interlocked.Decrement(ref _pendingRevalidations);
+            _logger.LogDebug("[Ratings] 后台刷新队列已满，跳过此次刷新: {Key}", key);
+            return;
+        }
+
+        var acquired = false;
+        try
+        {
+            await _backgroundGate.WaitAsync(_shutdownCts.Token).ConfigureAwait(false);
+            acquired = true;
+            await AwaitSharedAsync(query, config, key, fingerprint).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "[Ratings] 后台刷新失败: {Key}", key);
+        }
+        finally
+        {
+            if (acquired)
+            {
+                _backgroundGate.Release();
+            }
+
+            Interlocked.Decrement(ref _pendingRevalidations);
         }
     }
 
@@ -132,15 +228,21 @@ public sealed class RatingAggregator
             .Remove(new KeyValuePair<string, Lazy<Task<RatingsResponse>>>(key, lazy));
     }
 
-    private async Task<RatingsResponse> BuildAsync(RatingQuery query, PluginConfiguration config, string cacheKey, CancellationToken cancellationToken)
+    private async Task<RatingsResponse> BuildAsync(
+        RatingQuery inputQuery,
+        PluginConfiguration config,
+        string cacheKey,
+        string fingerprint,
+        CancellationToken cancellationToken)
     {
+        var query = inputQuery.Clone();
         var stopwatch = Stopwatch.StartNew();
         var context = new SourceContext
         {
             Config = config,
             Http = _http,
             Logger = _logger,
-            Wikidata = new WikidataHelper(_http)
+            Wikidata = _wikidata
         };
 
         var response = new RatingsResponse
@@ -157,9 +259,21 @@ public sealed class RatingAggregator
 
         try
         {
+            var episodeOnly = (query.IsEpisode || query.IsSeason) && config.EnableEpisodeRatings;
+            var enabledEnrichment = episodeOnly
+                ? Array.Empty<IRatingSource>()
+                : _registry.All
+                    .Where(source => source.Key is not ("tmdb" or "mdblist"))
+                    .Where(source => source.IsEnabled(config))
+                    .ToArray();
+
+            var needsImdbId = enabledEnrichment.Any(source =>
+                source.Key is "anilist" or "douban" or "allocine" or "certifications");
+
             // ---- 三路并发启动：补 IMDb ID、主数据源、单集 TMDb 互不依赖 ----
             Task<string?>? imdbTask = null;
-            if (string.IsNullOrWhiteSpace(query.ImdbId)
+            if (needsImdbId
+                && string.IsNullOrWhiteSpace(query.ImdbId)
                 && config.EnableTmdb
                 && !string.IsNullOrWhiteSpace(query.TmdbId))
             {
@@ -176,10 +290,29 @@ public sealed class RatingAggregator
                 response.Errors.Add("mdblist: 已在配置中禁用");
             }
 
-            var episodeOnly = (query.IsEpisode || query.IsSeason) && config.EnableEpisodeRatings;
             Task<SourceResult>? episodeTask = episodeOnly && config.EnableTmdb
                 ? RunAsync(_registry.Tmdb, query, context, cancellationToken)
                 : null;
+
+            // 若入参已带 IMDb ID，只依赖 IMDb ID 的增强源直接与 MDBList 并行启动，缩短总等待时长
+            var earlyEnrichment = new List<Task<SourceResult>>();
+            var earlyKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!episodeOnly && !string.IsNullOrWhiteSpace(query.ImdbId) && enabledEnrichment.Length > 0)
+            {
+                foreach (var source in enabledEnrichment)
+                {
+                    if (source.Key is "allocine" or "certifications")
+                    {
+                        earlyKeys.Add(source.Key);
+                        earlyEnrichment.Add(RunAsync(source, query, context, cancellationToken));
+                    }
+                }
+
+                if (earlyKeys.Count == 0 && enabledEnrichment.Any(s => s.Key is "anilist"))
+                {
+                    _ = _wikidata.PrefetchAsync(query.ImdbId!, config, _logger, cancellationToken);
+                }
+            }
 
             // ---- Wave 1：主数据 ----
             if (mainTask is not null)
@@ -213,7 +346,7 @@ public sealed class RatingAggregator
 
                 if (response.Ratings.Count > 0)
                 {
-                    return Finish(response, config, cacheKey, stopwatch, persist: true);
+                    return Finish(response, config, cacheKey, fingerprint, stopwatch, persist: true);
                 }
             }
 
@@ -229,11 +362,16 @@ public sealed class RatingAggregator
             }
 
             // ---- Wave 2：增强源并行，超出宽限期先返回已有结果 ----
-            var enrichment = _registry.All
-                .Where(source => source.Key is not ("tmdb" or "mdblist"))
-                .Where(source => source.IsEnabled(config))
-                .Select(source => RunAsync(source, query, context, cancellationToken))
-                .ToArray();
+            var enrichmentList = new List<Task<SourceResult>>(earlyEnrichment);
+            foreach (var source in enabledEnrichment)
+            {
+                if (!earlyKeys.Contains(source.Key))
+                {
+                    enrichmentList.Add(RunAsync(source, query, context, cancellationToken));
+                }
+            }
+
+            var enrichment = enrichmentList.ToArray();
 
             if (enrichment.Length > 0)
             {
@@ -242,13 +380,21 @@ public sealed class RatingAggregator
 
                 if (grace > 0)
                 {
-                    var first = await Task.WhenAny(all, Task.Delay(grace, cancellationToken)).ConfigureAwait(false);
+                    using var graceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    var delayTask = Task.Delay(grace, graceCts.Token);
+                    var first = await Task.WhenAny(all, delayTask).ConfigureAwait(false);
+                    graceCts.Cancel();
+
                     if (!ReferenceEquals(first, all))
                     {
                         cancellationToken.ThrowIfCancellationRequested();
 
+                        // 保留未合并任何增强源的基线快照，供后台完成时一次性合并，避免重复合并已完成源
+                        var baseSnapshot = Clone(response, fromCache: false);
+
                         // 只取已完成的部分，剩余源在后台跑完并回填完整缓存
-                        var partial = Clone(response);
+                        var partial = Clone(response, fromCache: false);
+                        partial.Partial = true;
                         foreach (var task in enrichment)
                         {
                             if (task.IsCompletedSuccessfully)
@@ -257,17 +403,19 @@ public sealed class RatingAggregator
                             }
                         }
 
-                        // 先留一份未裁剪的快照给后台补全，Finish 会就地裁剪 Ratings
-                        var backgroundSnapshot = Clone(partial);
-                        CacheWhenComplete(all, backgroundSnapshot, config, cacheKey, stopwatch);
+                        CacheWhenComplete(all, baseSnapshot, config, cacheKey, fingerprint, stopwatch);
 
-                        var finished = Finish(partial, config, cacheKey, stopwatch, persist: false, partial: true);
+                        var finished = Finish(partial, config, cacheKey, fingerprint, stopwatch, persist: false, partial: true);
 
-                        // 部分结果也写一个很短的 TTL：否则紧接着再有人打开同一部片，
-                        // 会因为缓存未命中而把整套外部请求重打一遍
-                        if (config.CacheMinutes > 0)
+                        // 部分结果仅写短时内存缓存（不触发落盘），避免紧接着的并发请求重打整套接口
+                        if (config.CacheMinutes > 0 && finished.Ratings.Count > 0)
                         {
-                            _cache.Set(cacheKey, finished, Math.Min(config.CacheMinutes, PartialCacheMinutes));
+                            _cache.Set(
+                                cacheKey,
+                                finished,
+                                Math.Min(config.CacheMinutes, PartialCacheMinutes),
+                                fingerprint,
+                                persistToDisk: false);
                         }
 
                         return finished;
@@ -287,7 +435,7 @@ public sealed class RatingAggregator
                     : "未获取到评分数据";
             }
 
-            return Finish(response, config, cacheKey, stopwatch, persist: true);
+            return Finish(response, config, cacheKey, fingerprint, stopwatch, persist: true);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -307,7 +455,7 @@ public sealed class RatingAggregator
     {
         try
         {
-            return await _registry.Tmdb.ResolveImdbIdAsync(query, context, cancellationToken).ConfigureAwait(false);
+            return await _registry.ResolveImdbIdAsync(query, context, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -326,9 +474,10 @@ public sealed class RatingAggregator
     /// </summary>
     private void CacheWhenComplete(
         Task<SourceResult[]> all,
-        RatingsResponse partialSnapshot,
+        RatingsResponse baseSnapshot,
         PluginConfiguration config,
         string cacheKey,
+        string fingerprint,
         Stopwatch stopwatch)
     {
         _ = all.ContinueWith(
@@ -336,18 +485,20 @@ public sealed class RatingAggregator
             {
                 try
                 {
-                    if (completed.Status != TaskStatus.RanToCompletion)
+                    if (Volatile.Read(ref _disposed) != 0 || completed.Status != TaskStatus.RanToCompletion)
                     {
                         return;
                     }
 
-                    var snapshot = Clone(partialSnapshot);
+                    var snapshot = Clone(baseSnapshot, fromCache: false);
+                    snapshot.Partial = null;
+                    snapshot.FetchedAt = DateTimeOffset.UtcNow;
                     foreach (var result in completed.Result)
                     {
                         MergeResult(snapshot, result, config);
                     }
 
-                    Finish(snapshot, config, cacheKey, stopwatch, persist: true);
+                    Finish(snapshot, config, cacheKey, fingerprint, stopwatch, persist: true);
                 }
                 catch (Exception ex)
                 {
@@ -374,6 +525,7 @@ public sealed class RatingAggregator
         RatingsResponse response,
         PluginConfiguration config,
         string cacheKey,
+        string fingerprint,
         Stopwatch stopwatch,
         bool persist,
         bool partial = false)
@@ -391,9 +543,16 @@ public sealed class RatingAggregator
             response.Errors.Clear();
         }
 
-        if (persist)
+        if (persist && config.CacheMinutes > 0)
         {
-            _cache.Set(cacheKey, response, config.CacheMinutes);
+            if (response.Ratings.Count > 0)
+            {
+                _cache.Set(cacheKey, response, config.CacheMinutes, fingerprint, persistToDisk: true);
+            }
+            else
+            {
+                _cache.SetNegative(cacheKey, response, Math.Min(config.CacheMinutes, NegativeCacheMinutes), fingerprint);
+            }
         }
 
         _logger.LogInformation(
@@ -408,7 +567,7 @@ public sealed class RatingAggregator
         return response;
     }
 
-    private static RatingsResponse Clone(RatingsResponse source) => new()
+    private static RatingsResponse Clone(RatingsResponse source, bool fromCache) => new()
     {
         ItemId = source.ItemId,
         MediaType = source.MediaType,
@@ -420,6 +579,8 @@ public sealed class RatingAggregator
         Episode = source.Episode,
         Ratings = new List<RatingEntry>(source.Ratings),
         Badges = new List<string>(source.Badges),
+        FromCache = fromCache,
+        Partial = source.Partial,
         Errors = new List<string>(source.Errors),
         Message = source.Message,
         FetchedAt = source.FetchedAt
@@ -488,5 +649,23 @@ public sealed class RatingAggregator
             _logger.LogWarning(ex, "[Ratings] 数据源 {Source} 抛出异常", source.Key);
             return SourceResult.Failed($"{source.Key}: {ex.GetType().Name}");
         }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 1)
+        {
+            return;
+        }
+
+        try
+        {
+            _shutdownCts.Cancel();
+        }
+        catch
+        {
+        }
+
+        _shutdownCts.Dispose();
     }
 }

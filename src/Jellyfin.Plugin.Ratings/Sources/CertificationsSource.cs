@@ -32,24 +32,36 @@ public sealed partial class CertificationsSource : IRatingSource
         var result = new SourceResult();
         var imdbId = query.ImdbId!;
 
-        await AddRottenTomatoesBadgesAsync(imdbId, result, context, cancellationToken).ConfigureAwait(false);
-        await AddMetacriticBadgeAsync(imdbId, result, context, cancellationToken).ConfigureAwait(false);
+        var rtTask = FetchRottenTomatoesBadgesAsync(imdbId, context, cancellationToken);
+        var mcTask = FetchMetacriticBadgeAsync(imdbId, context, cancellationToken);
+
+        var badgeGroups = await Task.WhenAll(rtTask, mcTask).ConfigureAwait(false);
+        foreach (var group in badgeGroups)
+        {
+            foreach (var badge in group)
+            {
+                if (!result.Badges.Contains(badge))
+                {
+                    result.Badges.Add(badge);
+                }
+            }
+        }
 
         return result;
     }
 
-    private async Task AddRottenTomatoesBadgesAsync(
+    private async Task<List<string>> FetchRottenTomatoesBadgesAsync(
         string imdbId,
-        SourceResult result,
         SourceContext context,
         CancellationToken ct)
     {
+        var badges = new List<string>(2);
         var rtId = await context.Wikidata.GetRottenTomatoesIdAsync(imdbId, context.Config, context.Logger, ct)
             .ConfigureAwait(false);
 
         if (string.IsNullOrWhiteSpace(rtId))
         {
-            return;
+            return badges;
         }
 
         var target = rtId!.Trim();
@@ -64,7 +76,7 @@ public sealed partial class CertificationsSource : IRatingSource
                 || !IsRottenTomatoesHost(candidate.Host))
             {
                 context.Logger.LogDebug("[Ratings] 忽略非 rottentomatoes.com 的 RT 链接: {Host}", candidate?.Host ?? "-");
-                return;
+                return badges;
             }
 
             url = candidate.ToString();
@@ -77,13 +89,13 @@ public sealed partial class CertificationsSource : IRatingSource
         var page = await context.Http.GetAsync(url, context.Config, context.Logger, null, ct).ConfigureAwait(false);
         if (!page.Ok)
         {
-            return;
+            return badges;
         }
 
         var script = ScorecardRegex().Match(page.Body);
         if (!script.Success)
         {
-            return;
+            return badges;
         }
 
         var json = script.Groups[1].Value;
@@ -91,39 +103,41 @@ public sealed partial class CertificationsSource : IRatingSource
         if (json.Contains("\"certified\":true", StringComparison.Ordinal)
             && json.Contains("criticsScore", StringComparison.Ordinal))
         {
-            result.Badges.Add("tomatoes_certified");
+            badges.Add("tomatoes_certified");
         }
 
         if (json.Contains("POSITIVE\",\"certified\":true", StringComparison.Ordinal))
         {
-            result.Badges.Add("audience_certified");
+            badges.Add("audience_certified");
         }
+
+        return badges;
     }
 
-    private async Task AddMetacriticBadgeAsync(
+    private async Task<List<string>> FetchMetacriticBadgeAsync(
         string imdbId,
-        SourceResult result,
         SourceContext context,
         CancellationToken ct)
     {
+        var badges = new List<string>(1);
         var url = $"https://www.imdb.com/title/{imdbId}/criticreviews";
         var page = await context.Http.GetAsync(url, context.Config, context.Logger, null, ct).ConfigureAwait(false);
         if (!page.Ok)
         {
-            return;
+            return badges;
         }
 
         // 原脚本用 DOMParser 取 critic-reviews-title 下的两个数字：Metascore 与影评数
         var block = CriticBlockRegex().Match(page.Body);
         if (!block.Success)
         {
-            return;
+            return badges;
         }
 
         var numbers = NumberRegex().Matches(block.Groups[1].Value);
         if (numbers.Count < 2)
         {
-            return;
+            return badges;
         }
 
         var metascore = ParseInt(numbers[0].Value);
@@ -131,8 +145,10 @@ public sealed partial class CertificationsSource : IRatingSource
 
         if (metascore > 80 && reviewCount > 14)
         {
-            result.Badges.Add("metacritic_must_see");
+            badges.Add("metacritic_must_see");
         }
+
+        return badges;
     }
 
     private static int ParseInt(string raw)
